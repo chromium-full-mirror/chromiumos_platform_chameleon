@@ -169,6 +169,7 @@ ifeq ($(PLATFORM), Chrome OS)
 	@echo Please do \"\$ start chameleond\" or \"\$ restart chameleond\".
 else
 	@BUNDLE_VERSION=$(BUNDLE_VERSION) CHAMELEON_BOARD=$(CHAMELEON_BOARD) \
+	TIO_IMAGE_VERSION="$(TIO_IMAGE_VERSION)" \
 	deploy/deploy $(PLATFORM) $(PY_VERSION) $(NEEDS_SYSTEM_UPDATE) \
 	$(CHAMELEOND_DIR)
 	@echo Installing chameleon package on $(PLATFORM) platform is completed.
@@ -252,7 +253,8 @@ endif
 				"CHAMELEON_BOARD=$(CHAMELEON_BOARD)"\
 				"PY_VERSION=$(PY_VERSION)"\
 				"NEEDS_SYSTEM_UPDATE=$(NEEDS_SYSTEM_UPDATE)"\
-				"INSTALL_GRPC=$(INSTALL_GRPC)"
+				"INSTALL_GRPC=$(INSTALL_GRPC)"\
+				"TIO_IMAGE_VERSION=\"$(TIO_IMAGE_VERSION)\""
 
 .PHONY: prepare_install
 prepare_install:

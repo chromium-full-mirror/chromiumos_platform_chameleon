@@ -307,11 +307,17 @@ install_daemon_and_config () {
 
     CONFIG_TMP="$(mktemp /tmp/"${DAEMON_NAME}".XXXXXX)"
     commit_hash="$(cat ${COMMIT})"
+    image_ver="${TIO_IMAGE_VERSION:-}"
+    if [ -z "${image_ver}" ] && [ -r "${CONFIG_FILE}" ]; then
+        image_ver="$(sed -n 's/^TIO_IMAGE_VERSION=//p' \
+            "${CONFIG_FILE}" | tr -d '"')"
+    fi
     cat <<END >"${CONFIG_TMP}"
 CHAMELEOND_DIR="${CHAMELEOND_DIR}"
 BUNDLE_VERSION="${BUNDLE_VERSION}"
 BUNDLE_COMMIT_HASH="${commit_hash}"
 CHAMELEON_BOARD="${CHAMELEON_BOARD}"
+TIO_IMAGE_VERSION="${image_ver}"
 END
     mv -f "${CONFIG_TMP}" "${CONFIG_FILE}"
 }
