@@ -69,11 +69,15 @@ L2CAP connection, which causes unexpected behavior when emulating a HID device.
 Here, we remove the bluetoothd avrcp and a2dp modules if we aren't emulating an
 audio device.
 
+We also disable the experimental vcp (Volume Control Profile, UUID 0x1844)
+plugin loaded by BlueZ 5.66 under '-E', which otherwise advertises an
+unexpected Volume Control Service in SDP/GATT (b/591673328).
+
 The uppercased '-P' flag disables the comma-separated plugins that follow it
 """
-AUDIO_BTD_FLAGS = "-d -E -P input,sap"
-NON_AUDIO_BTD_FLAGS = "-d -E -P input,avrcp,a2dp,sap"
-SERIAL_PORT_BTD_FLAGS = "-C -d -E -P input,avrcp,a2dp,sap"
+AUDIO_BTD_FLAGS = "-d -E -P input,sap,vcp"
+NON_AUDIO_BTD_FLAGS = "-d -E -P input,avrcp,a2dp,sap,vcp"
+SERIAL_PORT_BTD_FLAGS = "-C -d -E -P input,avrcp,a2dp,sap,vcp"
 
 PERIPHERAL_BTD_FLAGS = {
     PeripheralKit.KEYBOARD: NON_AUDIO_BTD_FLAGS,
