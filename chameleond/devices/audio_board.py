@@ -164,6 +164,12 @@ class _AudioBoardSwitchController(object):
         25: (2, 5),
     }
 
+    # Switch 25 (RL28, I/O expander 2 bit 5) selects the 3.5mm TRRS jack
+    # pinout: 1 = CTIA (LRGM), 0 = OMTP (LRMG). Default to CTIA so strict
+    # CTIA codecs do not see Sleeve shorted to AudioBoard GND.
+    JACK_MODE_SWITCH = 25
+    _DEFAULT_ENABLED_SWITCHES = (JACK_MODE_SWITCH,)
+
     def __init__(self, io_controller):
         """Constructs an _AudioBoardSwitchController.
 
@@ -176,9 +182,9 @@ class _AudioBoardSwitchController(object):
         logging.info("_AudioBoardSwitchController initialized")
 
     def _ResetSwitches(self):
-        """Turns off all switches."""
+        """Resets all switches to their default states."""
         for number in list(self._SWITCH_EXPANDER_BIT_MAP.keys()):
-            self.EnableSwitch(number, False)
+            self.EnableSwitch(number, number in self._DEFAULT_ENABLED_SWITCHES)
 
     def EnableSwitch(self, number, enabled):
         """Enables/disables a switch.
@@ -190,6 +196,18 @@ class _AudioBoardSwitchController(object):
         logging.info("Set switch %d to %s", number, enabled)
         index, offset = self._SWITCH_EXPANDER_BIT_MAP[number]
         self._io_controller.SetBit(index, offset, 1 if enabled else 0)
+
+    def IsSwitchEnabled(self, number):
+        """Checks if a switch is enabled.
+
+        Args:
+            number: The switch number.
+
+        Returns:
+            True if the switch output bit is 1, False otherwise.
+        """
+        index, offset = self._SWITCH_EXPANDER_BIT_MAP[number]
+        return self._io_controller.ReadOutputBit(index, offset) == 1
 
 
 class _JackPluggerException(Exception):
@@ -737,6 +755,17 @@ class _AudioBus(object):
         return list(self._sinks)
 
 
+class AudioJackMode:
+    """Audio jack 3.5mm TRRS pinout modes controlled by SW25 (RL28).
+
+    - CTIA (LRGM): SW25 = 1 (Ring 2 -> GND, Sleeve -> MIC/BUTTON).
+    - OMTP (LRMG): SW25 = 0 (Ring 2 -> MIC/BUTTON, Sleeve -> GND).
+    """
+
+    CTIA = "CTIA"
+    OMTP = "OMTP"
+
+
 class AudioBoardException(Exception):
     """Errors in AudioBoard."""
 
@@ -746,12 +775,17 @@ class AudioBoard(chameleon_device.ChameleonDevice):
 
     The audio functions includes:
     1. Audio source/sink routing on audio bus 1 and 2.
-    2. TODO (cychiang) Audio jack mode switching between LRGM and LRMG.
+    2. Audio jack mode switching between CTIA (LRGM) and OMTP (LRMG).
     3. Audio jack plug/unplug control if audio board is connected to motor
        in audio box.
     4. TODO (cychiang) Audio button function switching.
     5. TODO (cychiang) Audio button press control.
     """
+
+    _JACK_MODE_TO_SWITCH_STATE = {
+        AudioJackMode.CTIA: True,
+        AudioJackMode.OMTP: False,
+    }
 
     def __init__(self, i2c_bus):
         """Runs the initialization sequence for the audio board.
@@ -812,9 +846,10 @@ class AudioBoard(chameleon_device.ChameleonDevice):
         logging.info("Audio board initialized")
 
     def Reset(self):
-        """Resets audio buses."""
+        """Resets audio buses, jack mode, and jack plugger."""
         for bus in list(self._audio_buses.values()):
             bus.Reset()
+        self.ResetJackMode()
         self.ResetJackPlugger()
 
     def SetConnection(self, bus_number, endpoint, enabled):
@@ -907,6 +942,42 @@ class AudioBoard(chameleon_device.ChameleonDevice):
                 "There is no jack plugger on this audio board."
             )
         self._jack_plugger.SetPlugStateAndCheck(enabled)
+
+    def SetJackMode(self, mode):
+        """Sets the 3.5mm audio jack pinout mode via SW25 (RL28).
+
+        Args:
+            mode: AudioJackMode.CTIA ("CTIA", LRGM) or AudioJackMode.OMTP
+                ("OMTP", LRMG).
+
+        Raises:
+            AudioBoardException: If mode is not valid.
+        """
+        if mode not in self._JACK_MODE_TO_SWITCH_STATE:
+            raise AudioBoardException(
+                "%s is not a valid audio jack mode" % mode
+            )
+        logging.info("Set audio jack mode to %s", mode)
+        self._switch_controller.EnableSwitch(
+            _AudioBoardSwitchController.JACK_MODE_SWITCH,
+            self._JACK_MODE_TO_SWITCH_STATE[mode],
+        )
+
+    def GetJackMode(self):
+        """Gets the current 3.5mm audio jack pinout mode from SW25 (RL28).
+
+        Returns:
+            AudioJackMode.CTIA if SW25 is enabled, AudioJackMode.OMTP otherwise.
+        """
+        if self._switch_controller.IsSwitchEnabled(
+            _AudioBoardSwitchController.JACK_MODE_SWITCH
+        ):
+            return AudioJackMode.CTIA
+        return AudioJackMode.OMTP
+
+    def ResetJackMode(self):
+        """Resets the 3.5mm audio jack pinout mode to default (CTIA / LRGM)."""
+        self.SetJackMode(AudioJackMode.CTIA)
 
     def ResetBluetooth(self):
         """Resets bluetooth module."""
