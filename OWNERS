@@ -2,20 +2,15 @@ set noparent
 include chromiumos/third_party/autotest:/BLUETOOTH_OWNERS
 
 # Google contributors
-cychiang@chromium.org
 kalin@chromium.org
 shijinabraham@chromium.org
 shijinabraham@google.com
 waihong@google.com
 yuhsuan@chromium.org
 danielwinkler@google.com
-yunjunlee@chromium.org
 elow@chromium.org
 
 # v3
 dabros@google.com
 barnas@google.com
 tmichalec@google.com
-
-# External contributors
-contact@emersion.fr
