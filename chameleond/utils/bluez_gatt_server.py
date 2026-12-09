@@ -12,8 +12,10 @@ from __future__ import print_function
 
 import logging
 import os
+import random
 import sys
 import threading
+import time
 
 import dbus
 import dbus.mainloop.glib
@@ -54,6 +56,21 @@ LE_ADVERTISEMENT_IFACE = "org.bluez.LEAdvertisement1"
 PUBLIC_DEVICE_ADDRESS = 0x00
 RANDOM_DEVICE_ADDRESS = 0x01
 
+# Advertising interval randomization for BlueZ LEAdvertisement1 (ms).
+# On RPi OS 12, HardwareReset() cold-boots BCM4345C0 before each test,
+# resetting its BLE advDelay PRNG to the same seed across peers. If two peers
+# share the same hardware advertising interval and enable advertising within
+# ~1 ms, they stay phase-locked and collide for the entire scan (b/594852790).
+# BCM4345C0 quantizes advInterval onto a 3.75 ms (6 x 0.625 ms slot) grid
+# (11 hardware buckets across 20..60 ms), while standard controllers honor
+# 0.625 ms steps (41 integer-ms values). Randomizing MinInterval across 20..60
+# ms separates peers on every event, and the 0..50 ms start jitter prevents
+# collisions when two peers land in the same hardware bucket.
+ADV_MIN_INTERVAL_MIN_MS = 20
+ADV_MIN_INTERVAL_MAX_MS = 60
+ADV_INTERVAL_SPAN_MS = 5
+ADV_START_JITTER_MAX_S = 0.05
+
 
 class Advertisement(dbus.service.Object):
     """org.bluez.LEAdvertisement1 interface implementation."""
@@ -63,17 +80,29 @@ class Advertisement(dbus.service.Object):
     def __init__(self, bus, index, gatt_server):
         self.path = self.PATH_BASE + str(index)
         self._server = gatt_server
+        self._min_interval_ms = self._next_min_interval_ms()
         dbus.service.Object.__init__(self, bus, self.path)
+
+    @staticmethod
+    def _next_min_interval_ms():
+        return random.randint(ADV_MIN_INTERVAL_MIN_MS, ADV_MIN_INTERVAL_MAX_MS)
+
+    def randomize_interval(self):
+        """Picks a randomized MinInterval/MaxInterval pair in ms."""
+        min_ms = self._next_min_interval_ms()
+        self._min_interval_ms = min_ms
+        return min_ms, min_ms + ADV_INTERVAL_SPAN_MS
 
     def get_path(self):
         return dbus.ObjectPath(self.path)
 
     def get_properties(self):
+        min_ms = self._min_interval_ms
         properties = {
             "Type": dbus.String("peripheral"),
             "Discoverable": dbus.Boolean(True),
-            "MinInterval": dbus.UInt32(30),
-            "MaxInterval": dbus.UInt32(35),
+            "MinInterval": dbus.UInt32(min_ms),
+            "MaxInterval": dbus.UInt32(min_ms + ADV_INTERVAL_SPAN_MS),
         }
         if "FAST_PAIR" in self._server.device_type:
             service_data = self._server.app.GetServiceData()
@@ -260,19 +289,48 @@ class GATTServer(object):
         self._ad_reg_event.set()
 
     def _RegisterAdvertisement(self):
-        if not self._advertisement or self._ad_registered:
+        if (
+            not self._advertisement
+            or self._ad_registered
+            or self._reregistering
+        ):
+            return
+        on_main_loop = GObject.MainContext.default().is_owner()
+        if not on_main_loop:
+            # Skip jitter on the GLib main loop to avoid blocking D-Bus
+            # dispatch; on RPC threads, jitter start time so concurrent
+            # multi-peer registrations do not collide if two peers pick the
+            # same hardware interval.
+            time.sleep(random.uniform(0.0, ADV_START_JITTER_MAX_S))
+            # Re-check state after sleeping in case cleanup(),
+            # SetDiscoverable(False), or an adapter restart
+            # (OnInterfacesAdded) raced with the sleep.
+            if (
+                not self._discoverable
+                or self._ad_registered
+                or self._reregistering
+            ):
+                return
+        ad = self._advertisement
+        if not ad:
             return
         ad_manager = self._GetAdManager()
         if not ad_manager:
             return
+        min_ms, max_ms = ad.randomize_interval()
+        logging.info(
+            "Registering LE advertisement (interval=%d-%d ms)",
+            min_ms,
+            max_ms,
+        )
         self._ad_reg_event.clear()
         ad_manager.RegisterAdvertisement(
-            self._advertisement.get_path(),
+            ad.get_path(),
             {},
             reply_handler=self._RegisterAdvertisementCB,
             error_handler=self._RegisterAdvertisementErrCB,
         )
-        if not GObject.MainContext.default().is_owner():
+        if not on_main_loop:
             self._ad_reg_event.wait(timeout=2.0)
 
     def _UnregisterAdvertisement(self):
