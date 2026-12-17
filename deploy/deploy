@@ -231,6 +231,94 @@ install_prebuilt_grpc_packages() {
 
 }
 
+sox_is_installed() {
+    command -v sox >/dev/null 2>&1 &&
+        sox --version >/dev/null 2>&1 &&
+        sox -h 2>&1 | grep -q 'AUDIO DEVICE DRIVERS:.*alsa'
+}
+
+install_cyclone5_sox() {
+    local sox_name='sox-14.4.2-armhf-cyclone5.tar.gz'
+    local sox_tarball="${DIST_PATH}/${sox_name}"
+
+    if [ ! -f "${sox_tarball}" ]; then
+        download_cloud_file "prebuilt_packages/${sox_name}" "${DIST_PATH}"
+    fi
+
+    mkdir -p /usr/lib/arm-linux-gnueabihf/sox
+    chmod 0755 /usr/lib/arm-linux-gnueabihf /usr/lib/arm-linux-gnueabihf/sox
+    if tar -xzof "${sox_tarball}" -C /; then
+        rm -f "${sox_tarball}"
+    else
+        die "Error installing SoX from ${sox_name}"
+    fi
+}
+
+install_rpi_sox() {
+    echo "Installing SoX with ALSA driver via apt-get..."
+    apt-get update >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get -y install \
+        sox libsox-fmt-alsa >/dev/null 2>&1 || true
+
+    if sox_is_installed; then
+        return 0
+    fi
+
+    # EOL Raspbian Buster hosts cannot fetch from raspbian.raspberrypi.org
+    # (404). Fall back to the mirrored official Buster armhf .deb bundle.
+    local os_release="${OS_RELEASE_FILE:-/etc/os-release}"
+    local os_version=''
+    local arch=''
+    if [ -r "${os_release}" ]; then
+        os_version="$(grep '^VERSION_CODENAME=' "${os_release}" |
+            cut -d'=' -f2 | tr -d '"')"
+    fi
+    if command -v dpkg >/dev/null 2>&1; then
+        arch="$(dpkg --print-architecture 2>/dev/null)"
+    fi
+
+    if [ "${os_version}" = "buster" ] && [ "${arch}" = "armhf" ]; then
+        local sox_name='sox-14.4.2-armhf-raspbian-buster.tar.gz'
+        local sox_tarball="${DIST_PATH}/${sox_name}"
+        local sox_tmp=''
+
+        if [ ! -f "${sox_tarball}" ]; then
+            download_cloud_file "prebuilt_packages/${sox_name}" "${DIST_PATH}"
+        fi
+
+        sox_tmp="$(mktemp -d /tmp/sox.XXXXXX)" ||
+            die "Failed to create temp directory for SoX packages"
+        if tar -xzf "${sox_tarball}" -C "${sox_tmp}" &&
+            DEBIAN_FRONTEND=noninteractive dpkg -i "${sox_tmp}"/*.deb; then
+            rm -rf "${sox_tmp}" "${sox_tarball}"
+        else
+            rm -rf "${sox_tmp}"
+            die "Error installing SoX from ${sox_name}"
+        fi
+    fi
+}
+
+validate_sox_installation() {
+    if sox_is_installed; then
+        echo "SoX with ALSA driver is already installed"
+        return 0
+    fi
+
+    if [ "${PLATFORM}" = "cyclone5" ]; then
+        install_cyclone5_sox
+    elif [ "${PLATFORM}" = "raspberrypi" ]; then
+        install_rpi_sox
+    else
+        die "Unsupported platform for SoX installation: ${PLATFORM}"
+    fi
+
+    if sox_is_installed; then
+        echo "SoX with ALSA driver installed"
+    else
+        die "SoX installation failed verification"
+    fi
+}
+
 initiate_session_for_pi() {
     if loginctl enable-linger pi; then
         echo "Session for pi is initiated"
@@ -561,6 +649,7 @@ if [ "${IS_BLUETOOTH_PEER}" -eq 1 ]; then
     if [ "${PLATFORM}" = "raspberrypi" ]; then
         validate_wbs_packages_installation
         validate_audio_test_data_packages_installation
+        validate_sox_installation
     fi
 
     unblock_bluetooth_wlan
@@ -696,6 +785,7 @@ if [ "${PLATFORM}" = "cyclone5" ]; then
     validate_python_package_installation "schedule"
     validate_python_package_installation "six"
     validate_python_package_installation "pyserial"
+    validate_sox_installation
 
     FPGA_DIR="$(dirname "${SCRIPT}")/../updatable/${CHAMELEON_BOARD}"
     FPGA_BOOT_PART=$(fdisk -l /dev/mmcblk0 | grep 'Unknown' | cut -f1 -d' ')
