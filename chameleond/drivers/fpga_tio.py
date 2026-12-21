@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -1513,13 +1514,30 @@ class ChameleondDriver(ChameleondInterface):
         file_utils.RegisterFileToken(self._file_dict, token, filename)
 
         arecord_cmd = audio_utils.GetArecordCommand(input_node)
-        tee_cmd = ["tee", full_path]
+        # BusyBox tee throughput caps below 48 kHz stereo PCM (192 KB/s) and
+        # triggers ALSA XRUNs in the capture->sox pipeline.
+        tee_cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "with open(sys.argv[1], 'wb', buffering=0) as f:\n"
+                "    while True:\n"
+                "        b = sys.stdin.buffer.read1(16384)\n"
+                "        if not b:\n"
+                "            break\n"
+                "        sys.stdout.buffer.write(b)\n"
+                "        sys.stdout.buffer.flush()\n"
+                "        f.write(b)\n"
+            ),
+            full_path,
+        ]
         sox_cmd = audio_utils.GetSoxEchoCommand(output_node, delay_in_sec)
 
         logging.info(
             "Running StartRouteWithMultiTapDelay command pipeline: %s | %s | %s",
             " ".join(arecord_cmd),
-            " ".join(tee_cmd),
+            f"{sys.executable} <tee> {full_path}",
             " ".join(sox_cmd),
         )
 

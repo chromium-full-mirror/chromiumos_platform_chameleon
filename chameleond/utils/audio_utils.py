@@ -465,7 +465,7 @@ def GetArecordCommand(input_node, record_time=None):
         "-D",
         input_node,
         "-f",
-        "cd",
+        "dat",  # Match the 48 kHz UAC2 gadget rate.
         "-t",
         "wav",
     ]

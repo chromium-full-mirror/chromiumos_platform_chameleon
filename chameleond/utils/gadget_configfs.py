@@ -10,6 +10,7 @@ Details of gadget config is at chameleond/utils/usb_multifunctional_gadget.py
 import base64
 import logging
 from pathlib import Path
+import subprocess
 from typing import List
 
 
@@ -23,6 +24,30 @@ class GadgetConfigFSException(Exception):
 
 def CreateGadget(gadget_name: str, gadget_config: dict):
     """Create a gadget file structure based on gadget config"""
+    # Lazily mount configfs when not already mounted on the host.
+    if (
+        not CONFIGFS_DEFAULT_PATH.exists()
+        and not CONFIGFS_DEFAULT_PATH.parent.is_mount()
+    ):
+        result = subprocess.run(
+            [
+                "mount",
+                "-t",
+                "configfs",
+                "none",
+                str(CONFIGFS_DEFAULT_PATH.parent),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            logging.warning(
+                "Failed to mount configfs at %s (rc=%d): %s",
+                CONFIGFS_DEFAULT_PATH.parent,
+                result.returncode,
+                (result.stderr or "").strip(),
+            )
     if not CONFIGFS_DEFAULT_PATH.exists():
         raise ValueError(
             f"Cannot find {CONFIGFS_DEFAULT_PATH}, libcomposite "

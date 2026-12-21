@@ -18,6 +18,7 @@ sys.modules["serial"] = MagicMock()
 sys.modules["btsocket"] = MagicMock()
 
 from chameleond.drivers import fpga_tio
+from chameleond.utils import audio_utils
 from chameleond.utils import ids
 
 
@@ -98,7 +99,7 @@ class TestChameleondDriverAEC(unittest.TestCase):
             "-D",
             "plughw:8,0",
             "-f",
-            "cd",
+            "dat",
             "-t",
             "wav",
         ]
@@ -130,7 +131,8 @@ class TestChameleondDriverAEC(unittest.TestCase):
 
         # Check tee call
         tee_args = mock_popen.call_args_list[1][0][0]
-        self.assertEqual(tee_args[0], "tee")
+        self.assertEqual(tee_args[0], sys.executable)
+        self.assertIn("buffering=0", tee_args[2])
         self.assertIn(full_path, tee_args)
 
         # Check sox call
@@ -262,6 +264,37 @@ class TestChameleondDriverAEC(unittest.TestCase):
 
         with self.assertRaises(fpga_tio.DriverError):
             fpga_tio.ChameleondDriver.StopRouteWithMultiTapDelay(self_mock)
+
+    @patch("chameleond.utils.audio_utils.system_tools.SystemTools.GetToolPath")
+    def test_GetArecordCommand(self, mock_get_tool_path):
+        mock_get_tool_path.return_value = "/usr/bin/arecord"
+
+        self.assertEqual(
+            audio_utils.GetArecordCommand("plughw:8,0"),
+            [
+                "/usr/bin/arecord",
+                "-D",
+                "plughw:8,0",
+                "-f",
+                "dat",
+                "-t",
+                "wav",
+            ],
+        )
+        self.assertEqual(
+            audio_utils.GetArecordCommand("plughw:8,0", record_time=5),
+            [
+                "/usr/bin/arecord",
+                "-D",
+                "plughw:8,0",
+                "-f",
+                "dat",
+                "-t",
+                "wav",
+                "-d",
+                "5",
+            ],
+        )
 
 
 if __name__ == "__main__":

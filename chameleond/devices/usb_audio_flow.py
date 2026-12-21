@@ -62,6 +62,7 @@ class USBAudioFlow(chameleon_device.Flow):
         self._subprocess = None
         self._supported_data_format = None
         self._init_for_device_mode_done = False
+        self._analog_plugged = False
 
     def IsDetected(self):
         """Returns if the device can be detected."""
@@ -113,8 +114,11 @@ class USBAudioFlow(chameleon_device.Flow):
         """Returns a Boolean value reflecting the status of USB audio gadget driver.
 
         Returns:
-          True if USB audio gadget driver is enabled. False otherwise.
+          True if USB audio gadget driver is enabled, or the analog audio
+            testbed relay is plugged. False otherwise.
         """
+        if analog_audio_testbed.Exists():
+            return self._analog_plugged
         return self._usb_ctrl.DriverIsEnabled()
 
     def Plug(self):
@@ -137,6 +141,11 @@ class USBAudioFlow(chameleon_device.Flow):
                 "TRRS" if use_trrs else "TRS",
             )
             analog_audio_testbed.SwitchRelay(True, use_trrs)
+            self._analog_plugged = True
+            # Skip gadget driver control on analog testbeds, which may lack
+            # a UDC.
+            logging.info("Plug: Completed")
+            return
         self._usb_ctrl.EnableDriver()
         logging.info("Plug: Completed")
 
@@ -160,6 +169,11 @@ class USBAudioFlow(chameleon_device.Flow):
                 "TRRS" if use_trrs else "TRS",
             )
             analog_audio_testbed.SwitchRelay(False, use_trrs)
+            self._analog_plugged = False
+            # Skip gadget driver control on analog testbeds, which may lack
+            # a UDC.
+            logging.info("Unplug: Completed")
+            return
         self._usb_ctrl.DisableDriver()
         logging.info("Unplug: Completed")
 
@@ -325,6 +339,12 @@ class InputUSBAudioFlow(USBAudioFlow):
         self._captured_file_type = capture_configs.file_type
         self._usb_ctrl.SetDriverCaptureConfigs(capture_configs)
 
+    def _GetCaptureDataFormat(self):
+        """Returns capture data format for active USB or analog testbed."""
+        if analog_audio_testbed.Exists():
+            return self._usb_ctrl.GetConfiguredCaptureDataFormat()
+        return self._usb_ctrl.GetSupportedCaptureDataFormat()
+
     def StartCapturingAudio(self, has_file):
         """Starts capturing audio.
 
@@ -333,9 +353,7 @@ class InputUSBAudioFlow(USBAudioFlow):
         """
         if not has_file:
             raise USBAudioFlowError("USB Audio only supports save to file")
-        self._supported_data_format = (
-            self._usb_ctrl.GetSupportedCaptureDataFormat()
-        )
+        self._supported_data_format = self._GetCaptureDataFormat()
         self._supported_data_format.file_type = self._captured_file_type
         device_name = self._GetUSBAudioDevice("arecord")
         params_list = self._GetAlsaUtilCommandArgs(
@@ -404,7 +422,7 @@ class InputUSBAudioFlow(USBAudioFlow):
 
     def GetAudioChannelMapping(self):
         """Obtains the channel mapping."""
-        data_format = self._usb_ctrl.GetSupportedCaptureDataFormat()
+        data_format = self._GetCaptureDataFormat()
         return list(range(data_format.channel))
 
 
@@ -448,6 +466,12 @@ class OutputUSBAudioFlow(USBAudioFlow):
         )
         self._usb_ctrl.SetDriverPlaybackConfigs(playback_configs)
 
+    def _GetPlaybackDataFormat(self):
+        """Returns playback data format for active USB or analog testbed."""
+        if analog_audio_testbed.Exists():
+            return self._usb_ctrl.GetConfiguredPlaybackDataFormat()
+        return self._usb_ctrl.GetSupportedPlaybackDataFormat()
+
     def StartPlayingAudio(self, path, data_format):
         """Starts playing audio data from the path.
 
@@ -460,9 +484,7 @@ class OutputUSBAudioFlow(USBAudioFlow):
           USBAudioFlowError if data format of the file at path does not comply with
             the configurations of the USB driver.
         """
-        self._supported_data_format = (
-            self._usb_ctrl.GetSupportedPlaybackDataFormat()
-        )
+        self._supported_data_format = self._GetPlaybackDataFormat()
         if self._InputDataFormatIsCompatible(data_format):
             data_format_object = audio.CreateAudioDataFormatFromDict(
                 data_format

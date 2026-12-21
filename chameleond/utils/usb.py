@@ -10,6 +10,7 @@ import logging
 import re
 import subprocess
 
+from chameleond.utils import gadget_configfs
 from chameleond.utils import system_tools
 from chameleond.utils import usb_audio_configs
 
@@ -37,11 +38,12 @@ class USBController(object):
     # List of builtin drivers
     _builtins = ""
 
-    def __init__(self, module):
-        """Initializes a USBAudioController object.
+    def __init__(self, module, unload_on_init=True):
+        """Initializes a USBController object.
 
-        Modprobe command to remove driver module from kernel is called to make sure
-        the module is not in kernel at initialization.
+        Modprobe command to remove driver module from kernel is called when
+        unload_on_init is True to make sure the module is not in kernel at
+        initialization.
         """
         self._module = module
         # Trying to remove a builtin module will result in an error.
@@ -59,7 +61,7 @@ class USBController(object):
         self._builtins = subprocess.check_output(
             checkforbuiltins_cmd, stderr=subprocess.STDOUT, shell=True
         ).decode()
-        if self._module not in self._builtins:
+        if unload_on_init and self._module not in self._builtins:
             system_tools.SystemTools.Call("modprobe", "-r", self._module)
 
     @property
@@ -257,15 +259,31 @@ class USBController(object):
 
 
 class USBAudioController(USBController):
-    """Provides interface to control USB audio driver.
+    """Provides interface to control USB audio driver via configfs uac2.
 
     Attributes:
       _driver_configs_to_set: A USBAudioDriverConfigs object used to store user-
                               set changes.
       _driver_configs_in_use: A USBAudioDriverConfigs object representing the
-                              the configurations currently in use by the driver,
-                              if it is successfully modprobed.
+                              configurations currently in use by the driver,
+                              if it is successfully enabled.
     """
+
+    _GADGET_NAME = "g_audio_cfg"
+    _REQUIRED_MODULES = ("libcomposite", "usb_f_uac2")
+    _LEGACY_AUDIO_MODULE = "g_audio"
+    # Legacy g_audio hardcodes req_number=2, limiting Chameleon v2 high-speed
+    # capture to ~32 kHz; 8 requests sustain 48 kHz.
+    _DEFAULT_REQ_NUMBER = 8
+    _DEFAULT_VENDOR_ID = "0x1d6b"
+    _DEFAULT_PRODUCT_ID = "0x0101"
+    _DEFAULT_BCD_DEVICE = "0x0100"
+    _DEFAULT_BCD_USB = "0x0200"
+    _DEFAULT_DEVICE_CLASS = "0xef"
+    _DEFAULT_DEVICE_SUBCLASS = "0x02"
+    _DEFAULT_DEVICE_PROTOCOL = "0x01"
+    _DEFAULT_MANUFACTURER = "Linux"
+    _DEFAULT_PRODUCT = "Linux USB Audio Gadget"
 
     def __init__(self):
         """Initializes a USBAudioController object.
@@ -275,10 +293,76 @@ class USBAudioController(USBController):
         """
         self._driver_configs_to_set = usb_audio_configs.USBAudioDriverConfigs()
         self._driver_configs_in_use = None
-        super(USBAudioController, self).__init__("g_audio")
+        super(USBAudioController, self).__init__(
+            "libcomposite", unload_on_init=False
+        )
+        self._CleanupConfigfsGadget(ignore_errors=True)
+        self._UnloadLegacyAudioModule()
+
+    @property
+    def _is_modprobed(self):
+        """Returns True when the configfs UAC2 gadget is bound to a UDC."""
+        udc_path = (
+            gadget_configfs.CONFIGFS_DEFAULT_PATH / self._GADGET_NAME / "UDC"
+        )
+        try:
+            return udc_path.read_text(encoding="utf-8").strip() != ""
+        except OSError:
+            return False
+
+    def _CleanupConfigfsGadget(self, ignore_errors=False):
+        """Unbinds and removes any existing UAC2 configfs gadget."""
+        try:
+            gadget_configfs.ResetUDC(self._GADGET_NAME)
+            gadget_configfs.RemoveGadget(self._GADGET_NAME)
+        except Exception as e:
+            if not ignore_errors:
+                raise
+            logging.warning(
+                "Ignored error cleaning up gadget %s: %s",
+                self._GADGET_NAME,
+                e,
+            )
+
+    def _GetLoadedModules(self):
+        """Returns the set of currently loaded kernel module names."""
+        return {
+            line.split()[0]
+            for line in system_tools.SystemTools.Output("lsmod").splitlines()
+            if line.split()
+        }
+
+    def _UnloadLegacyAudioModule(self):
+        """Unloads legacy g_audio kernel module if loaded and not built-in."""
+        if (
+            self._LEGACY_AUDIO_MODULE not in self._builtins
+            and self._LEGACY_AUDIO_MODULE in self._GetLoadedModules()
+        ):
+            try:
+                system_tools.SystemTools.Call(
+                    "modprobe", "-r", self._LEGACY_AUDIO_MODULE
+                )
+            except Exception as e:
+                logging.warning(
+                    "Failed to unload %s: %s", self._LEGACY_AUDIO_MODULE, e
+                )
+
+    def DetectDriver(self):
+        """Detects if configfs UAC2 gadget modules are available."""
+        if self._is_modprobed:
+            return True
+        for module in self._REQUIRED_MODULES:
+            if module in self._builtins:
+                continue
+            try:
+                system_tools.SystemTools.Call("modinfo", module)
+            except Exception:
+                logging.info("Try to modinfo %s fail", module)
+                return False
+        return True
 
     def EnableDriver(self):
-        """Modprobes g_audio module with params from _driver_configs_to_set.
+        """Enables UAC2 audio gadget via configfs with _driver_configs_to_set.
 
         If the user wishes to change the current configurations into
         _driver_configs_to_set, the user should disable the driver with
@@ -287,38 +371,110 @@ class USBAudioController(USBController):
         EnableDriver() again.
 
         Returns:
-          The status code of modprobe result.
+          The status code of enable result.
 
         Raises:
           USBControllerError if the driver was not successfully enabled.
+          gadget_configfs.GadgetConfigFSException if UDC binding fails.
         """
+        if self._is_modprobed:
+            logging.warning("%s gadget is already enabled.", self._GADGET_NAME)
+            if self._driver_configs_in_use is None:
+                self._driver_configs_in_use = copy.deepcopy(
+                    self._driver_configs_to_set
+                )
+            return self.MODPROBE_DUPLICATED
+
+        loaded_modules = self._GetLoadedModules()
         try:
-            status = super(USBAudioController, self).EnableDriver()
-        except USBControllerError as e:
+            if (
+                self._LEGACY_AUDIO_MODULE not in self._builtins
+                and self._LEGACY_AUDIO_MODULE in loaded_modules
+            ):
+                system_tools.SystemTools.Call(
+                    "modprobe", "-r", self._LEGACY_AUDIO_MODULE
+                )
+            for module in self._REQUIRED_MODULES:
+                if module not in self._builtins:
+                    system_tools.SystemTools.Call("modprobe", module)
+            gadget_config = self._BuildGadgetConfig()
+            gadget_configfs.CreateGadget(self._GADGET_NAME, gadget_config)
+            gadget_configfs.SetUDC(self._GADGET_NAME)
+        except Exception as e:
             self._driver_configs_in_use = None
+            self._CleanupConfigfsGadget(ignore_errors=True)
+            if isinstance(
+                e,
+                (USBControllerError, gadget_configfs.GadgetConfigFSException),
+            ):
+                raise
             raise USBControllerError(str(e))
-        if status == self.MODPROBE_SUCCESS:
-            self._driver_configs_in_use = copy.deepcopy(
-                self._driver_configs_to_set
-            )
-        return status
 
-    def _MakeArgsForInsertModule(self):
-        """Puts all relevant driver configs from _driver_configs_to_set into a list.
+        self._driver_configs_in_use = copy.deepcopy(self._driver_configs_to_set)
+        return self.MODPROBE_SUCCESS
 
-        Returns:
-          A list of arguments formatted for calling modprobe command to insert
-            module.
-        """
-        params_dict = self._FormatDriverConfigsForModprobe(
+    def _BuildGadgetConfig(self):
+        """Builds a configfs UAC2 gadget config dict from driver configs."""
+        params = self._FormatDriverConfigsForModprobe(
             self._driver_configs_to_set
         )
-        args_list = self._modprobe_verbose_args
-        for key, value in list(params_dict.items()):
-            if value is not None:
-                item = key + "=" + str(value)
-                args_list.append(item)
-        return args_list
+        return {
+            "idVendor": (
+                params["idVendor"]
+                if params["idVendor"] is not None
+                else self._DEFAULT_VENDOR_ID
+            ),
+            "idProduct": (
+                params["idProduct"]
+                if params["idProduct"] is not None
+                else self._DEFAULT_PRODUCT_ID
+            ),
+            "bcdDevice": (
+                params["bcdDevice"]
+                if params["bcdDevice"] is not None
+                else self._DEFAULT_BCD_DEVICE
+            ),
+            "bcdUSB": self._DEFAULT_BCD_USB,
+            "bDeviceClass": self._DEFAULT_DEVICE_CLASS,
+            "bDeviceSubClass": self._DEFAULT_DEVICE_SUBCLASS,
+            "bDeviceProtocol": self._DEFAULT_DEVICE_PROTOCOL,
+            "strings/0x409": {
+                "manufacturer": (
+                    params["iManufacturer"]
+                    if params["iManufacturer"] is not None
+                    else self._DEFAULT_MANUFACTURER
+                ),
+                "product": (
+                    params["iProduct"]
+                    if params["iProduct"] is not None
+                    else self._DEFAULT_PRODUCT
+                ),
+                "serialnumber": (
+                    params["iSerialNumber"]
+                    if params["iSerialNumber"] is not None
+                    else ""
+                ),
+            },
+            # Functions must be created before configs symlink them.
+            # Omit c_hs_bint/p_hs_bint for kernel 5.4 compatibility.
+            "functions": {
+                "uac2.usb0": {
+                    "c_chmask": params["c_chmask"],
+                    "c_srate": params["c_srate"],
+                    "c_ssize": params["c_ssize"],
+                    "p_chmask": params["p_chmask"],
+                    "p_srate": params["p_srate"],
+                    "p_ssize": params["p_ssize"],
+                    "req_number": self._DEFAULT_REQ_NUMBER,
+                },
+            },
+            "configs/c.1": {
+                "MaxPower": 2,
+                "bmAttributes": "0xc0",
+                "strings/0x409": {"configuration": "Audio"},
+                "uac2.usb0": "ln:functions/uac2.usb0",
+            },
+        }
 
     def _FormatDriverConfigsForModprobe(self, driver_configs):
         """Converts configurations stored in driver_configs into modprobe arguments.
@@ -415,15 +571,32 @@ class USBAudioController(USBController):
             )
 
     def DisableDriver(self):
-        """Removes the g_audio module from kernel and update configs.
+        """Unbinds and removes the UAC2 configfs gadget and updates configs.
 
         Returns:
-          The status code of modprobe result.
+          The status code of disable result.
+
+        Raises:
+          USBControllerError if the gadget fails to be disabled.
         """
-        status = super(USBAudioController, self).DisableDriver()
-        if status in [self.MODPROBE_SUCCESS, self.MODPROBE_DUPLICATED]:
+        if not self._is_modprobed:
+            logging.warning("%s gadget is already removed.", self._GADGET_NAME)
+            try:
+                if (
+                    gadget_configfs.CONFIGFS_DEFAULT_PATH / self._GADGET_NAME
+                ).exists():
+                    self._CleanupConfigfsGadget()
+            except Exception as e:
+                raise USBControllerError("Driver failed to be disabled: %s" % e)
             self._driver_configs_in_use = None
-        return status
+            return self.MODPROBE_DUPLICATED
+
+        try:
+            self._CleanupConfigfsGadget()
+        except Exception as e:
+            raise USBControllerError("Driver failed to be disabled: %s" % e)
+        self._driver_configs_in_use = None
+        return self.MODPROBE_SUCCESS
 
     def GetSupportedPlaybackDataFormat(self):
         """Returns the playback data format as supported by the USB driver.
@@ -435,7 +608,7 @@ class USBAudioController(USBController):
           An AudioDataFormat object that stores the playback data format supported
             by the USB driver.
         """
-        if not self._is_modprobed:
+        if not self._is_modprobed or self._driver_configs_in_use is None:
             error_message = (
                 "Invalid Call: Supported format not applicable "
                 "since driver is not enabled."
@@ -453,13 +626,21 @@ class USBAudioController(USBController):
           An AudioDataFormat object that stores the capture data format supported by
             the USB driver.
         """
-        if not self._is_modprobed:
+        if not self._is_modprobed or self._driver_configs_in_use is None:
             error_message = (
                 "Invalid Call: Supported format not applicable "
                 "since driver is not enabled."
             )
             raise USBControllerError(error_message)
         return self._driver_configs_in_use.GetCaptureConfigs()
+
+    def GetConfiguredPlaybackDataFormat(self):
+        """Returns a copy of the configured playback data format."""
+        return copy.deepcopy(self._driver_configs_to_set.GetPlaybackConfigs())
+
+    def GetConfiguredCaptureDataFormat(self):
+        """Returns a copy of the configured capture data format."""
+        return copy.deepcopy(self._driver_configs_to_set.GetCaptureConfigs())
 
     def SetDriverPlaybackConfigs(self, playback_configs):
         """Sets playback-related configs in _driver_configs_to_set.
